@@ -17,11 +17,9 @@ _PRINT_TO_STDERR: bool = False
 
 def test_startup_does_not_import_numpy_or_faiss():
     """Most commands don't need them, and importing them is most of startup"""
-    script = "import sys, threatexchange.cli.main; print({'numpy', 'faiss'} & set(sys.modules))"
-    out = subprocess.run(
-        [sys.executable, "-c", script], capture_output=True, text=True, check=True
-    )
-    assert out.stdout.strip() == "set()"
+    script = "import sys, threatexchange.cli.main; print('numpy' in sys.modules, 'faiss' in sys.modules)"
+    out = subprocess.check_output([sys.executable, "-c", script], text=True)
+    assert out.split() == ["False", "False"]
 
 
 def test_all_helps(te_cli: ThreatExchangeCLIE2eHelper, pytestconfig: Config):

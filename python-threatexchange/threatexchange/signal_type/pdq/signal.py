@@ -22,8 +22,7 @@ from threatexchange.exchanges.impl.fb_threatexchange_signal import (
     HasFbThreatExchangeIndicatorType,
 )
 
-# numpy, faiss and Pillow are imported where they are used, because
-# importing them here would slow the startup of everything that lists signal types
+# numpy and faiss are slow to import, so the modules using them load on first use
 if t.TYPE_CHECKING:
     from threatexchange.signal_type.pdq.pdq_index import PDQIndex
 

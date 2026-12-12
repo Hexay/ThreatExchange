@@ -3,7 +3,7 @@
 
 import typing as t
 
-# see signal.py for why numpy is imported lazily
+# numpy is imported on first use, see signal.py
 if t.TYPE_CHECKING:
     import numpy as np
 
