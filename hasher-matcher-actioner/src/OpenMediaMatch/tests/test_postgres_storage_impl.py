@@ -28,7 +28,7 @@ from threatexchange.signal_type.md5 import VideoMD5Signal
 
 from threatexchange.storage.interfaces import BankConfig, SignalExchangeAPIConfig
 from OpenMediaMatch.storage.interface import BankContentConfig
-from OpenMediaMatch.storage.postgres import database
+from OpenMediaMatch.storage.postgres import database, impl
 from OpenMediaMatch.storage.postgres.impl import (
     DefaultOMMStore,
     _BulkDbOpExchangeDataHelper,
@@ -353,6 +353,68 @@ def test_exchange_sync_removals_keep_other_content(
     storage.exchange_commit_fetch(cfg, checkpoint, unconvertible, checkpoint)
     monkeypatch.undo()
     assert_content()
+
+
+def test_exchange_commit_fetch_in_batches(
+    storage: DefaultOMMStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A delta larger than the batch size is synced the same as a small one, and
+    re-fetched rows aren't loaded as ORM objects.
+    """
+    monkeypatch.setattr(impl, "_COMMIT_FETCH_BATCH_SIZE", 3)
+    cfg = make_collab(storage)
+    checkpoint = StaticSampleSignalExchangeAPI.get_checkpoint_cls()()
+    maker = _FakeUpdateMaker()
+    storage.exchange_commit_fetch(cfg, None, maker.get_multi(10), checkpoint)
+
+    def signals(signal_type: type[SignalType]) -> set[str]:
+        return {s.signal_val for s in storage.bank_yield_content(signal_type)}
+
+    assert signals(VideoMD5Signal) == maker.signals
+
+    # Upstream now reports item 4 as a PDQ hash instead of an MD5
+    pdq = PdqSignal.get_examples()[0]
+    switched = maker.get_key(4)
+    convert = StaticSampleSignalExchangeAPI.naive_convert_to_signal_type
+
+    def convert_switched(cls, signal_types, collab, fetched):
+        if switched in fetched:
+            return {PdqSignal: {pdq: fetched[switched]}}
+        return convert(signal_types, collab, fetched)
+
+    monkeypatch.setattr(
+        StaticSampleSignalExchangeAPI,
+        "naive_convert_to_signal_type",
+        classmethod(convert_switched),
+    )
+    refetch = maker.get_multi(2)
+    refetch.update(
+        {maker.get_key(i): fetch_state.FetchedSignalMetadata() for i in range(10)}
+    )
+    refetch[maker.delete(8)] = None
+
+    loaded: list[object] = []
+
+    def on_load(target, context) -> None:
+        loaded.append(target)
+
+    models = (database.ExchangeData, database.BankContent, database.ContentSignal)
+    for model in models:
+        event.listen(model, "load", on_load)
+    try:
+        storage.exchange_commit_fetch(cfg, checkpoint, refetch, checkpoint)
+    finally:
+        for model in models:
+            event.remove(model, "load", on_load)
+    monkeypatch.undo()
+
+    assert loaded == []
+    assert signals(VideoMD5Signal) == maker.signals - {switched[1]}
+    assert signals(PdqSignal) == {pdq}
+    target = storage.get_current_index_build_target(VideoMD5Signal)
+    assert target is not None
+    assert target.total_hash_count == maker.count - 1
 
 
 def test_sync_bankable_content_deletes_only_listed_content(

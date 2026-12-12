@@ -4,7 +4,8 @@
 The default store for accessing persistent data on OMM.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import itertools
 import pickle
 import logging
 import time
@@ -13,7 +14,7 @@ import typing as t
 import flask
 import flask_migrate
 
-from sqlalchemy import select, delete, func, Select, insert, update
+from sqlalchemy import select, delete, func, Select, insert, tuple_, update
 from sqlalchemy.orm import joinedload
 from sqlalchemy.sql.expression import ClauseElement, Executable
 from sqlalchemy.ext.compiler import compiles
@@ -55,6 +56,9 @@ from OpenMediaMatch.storage.postgres.database import (
     get_write_session,
     init_read_replica,
 )
+
+# Rows of a fetch synced per round of statements in exchange_commit_fetch
+_COMMIT_FETCH_BATCH_SIZE = 5000
 
 
 class DefaultOMMStore(IFlaskUnifiedStore):
@@ -429,30 +433,35 @@ class DefaultOMMStore(IFlaskUnifiedStore):
         assert api_cls is not None, "Invalid API cls?"
         collab_config = cfg.as_storage_iface_cls_typed(api_cls)
 
+        # An API can hand over its whole dataset as one delta
+        items = iter(dat.items())
+        while batch := dict(itertools.islice(items, _COMMIT_FETCH_BATCH_SIZE)):
+            self._exchange_sync_fetched(cfg, api_cls, collab_config, batch)
+
+        if fetch_status is None:
+            fetch_status = database.ExchangeFetchStatus(collab=cfg)
+        fetch_status.set_checkpoint(checkpoint)
+
+        sesh.add(fetch_status)
+        sesh.commit()
+
+    def _exchange_sync_fetched(
+        self,
+        cfg: database.ExchangeConfig,
+        api_cls: TSignalExchangeAPICls,
+        collab_config: CollaborationConfigBase,
+        dat: t.Dict[t.Any, t.Any],
+    ) -> None:
+        sesh = get_write_session()
         # To optimize what is essentially a bulk insert,
         # we break this up into four passes:
-        # 1. Select all the existing records with the given keys, already joined
+        # 1. Select all the existing records with the given keys
         # 2. Partition the existing ExportData records into creates, updates, and deletes - execute those
         # 3. Create any missing bankable content
         # 4. Partition the signal updates into creates and deletes - execute those
-        # Commit
 
         # Pass 1 - select the full state already in the database
-        existing_xds = {
-            record.fetch_id: record
-            for record in sesh.execute(
-                select(database.ExchangeData)
-                .where(database.ExchangeData.collab_id == cfg.id)
-                .where(database.ExchangeData.fetch_id.in_([str(k) for k in dat]))
-                .options(
-                    joinedload(database.ExchangeData.bank_content).joinedload(
-                        database.BankContent.signals
-                    )
-                )
-            )
-            .unique()
-            .scalars()
-        }
+        existing_xds = _select_existing_exchange_data(cfg.id, [str(k) for k in dat])
 
         xd_to_create: list[t.Tuple[dict[str, t.Any], _BulkDbOpExchangeDataHelper]] = []
         xd_to_update = []
@@ -531,13 +540,6 @@ class DefaultOMMStore(IFlaskUnifiedStore):
         sesh.flush()
         _sync_bankable_content(op_helpers, cfg.import_bank.id)
         _sync_content_signal(op_helpers)
-
-        if fetch_status is None:
-            fetch_status = database.ExchangeFetchStatus(collab=cfg)
-        fetch_status.set_checkpoint(checkpoint)
-
-        sesh.add(fetch_status)
-        sesh.commit()
 
     def exchange_get_data(
         self,
@@ -795,6 +797,44 @@ def _check_credentials_for_api(
         )
 
 
+def _select_existing_exchange_data(
+    collab_id: int, fetch_ids: list[str]
+) -> dict[str, "_ExistingExchangeData"]:
+    """
+    First pass: the stored state for these fetch ids, as plain columns.
+
+    One query per table, since a three-table join makes Postgres scan all of
+    exchange_data and bank_content instead of using their indices.
+    """
+    sesh = get_write_session()
+    xd, bc, cs = database.ExchangeData, database.BankContent, database.ContentSignal
+    by_xd_id = {
+        id: _ExistingExchangeData(id, fetch_id, pickled)
+        for id, fetch_id, pickled in sesh.execute(
+            select(xd.id, xd.fetch_id, xd.pickled_fetch_signal_metadata)
+            .where(xd.collab_id == collab_id)
+            .where(xd.fetch_id.in_(fetch_ids))
+        )
+    }
+    by_bc_id: dict[int, _ExistingExchangeData] = {}
+    if by_xd_id:
+        for bc_id, xd_id in sesh.execute(
+            select(bc.id, bc.imported_from_id).where(
+                bc.imported_from_id.in_(list(by_xd_id))
+            )
+        ):
+            by_bc_id[bc_id] = by_xd_id[xd_id]
+            by_xd_id[xd_id].bank_content_id = bc_id
+    if by_bc_id:
+        for bc_id, signal_type, signal_val in sesh.execute(
+            select(cs.content_id, cs.signal_type, cs.signal_val).where(
+                cs.content_id.in_(list(by_bc_id))
+            )
+        ):
+            by_bc_id[bc_id].signals.append((signal_type, signal_val))
+    return {existing.fetch_id: existing for existing in by_xd_id.values()}
+
+
 def _sync_bankable_content(
     # ops is modified during the course of the function
     ops: dict[int, "_BulkDbOpExchangeDataHelper"],
@@ -845,12 +885,10 @@ def _sync_content_signal(
     """
     sesh = get_write_session()
     to_add: list[dict[str, t.Any]] = []
-    to_delete: list[database.ContentSignal] = []
+    # ContentSignal primary keys: (content_id, signal_type)
+    to_delete: list[tuple[int | None, str]] = []
     for op in ops.values():
-        unseen_signals_in_db_for_fetch_key = {
-            (signal.signal_type, signal.signal_val): signal
-            for signal in op.existing_signals
-        }
+        unseen_signals_in_db_for_fetch_key = set(op.existing_signals)
 
         # Additions / modifications
         for signal_type, signal_to_metadata in op.update_as_signals.items():
@@ -861,7 +899,7 @@ def _sync_content_signal(
                 if k in unseen_signals_in_db_for_fetch_key:
                     # If we need to sync the record, here's where we do it
                     # Remove from the list of signals
-                    del unseen_signals_in_db_for_fetch_key[k]
+                    unseen_signals_in_db_for_fetch_key.remove(k)
                 else:
                     to_add.append(
                         {
@@ -873,14 +911,35 @@ def _sync_content_signal(
         # Removals
         # At this point, we've popped all the ones that are still in the record
         # Any left are ones that have been removed from the API copy
-        for cs in unseen_signals_in_db_for_fetch_key.values():
-            to_delete.append(cs)
+        for existing_type, _ in unseen_signals_in_db_for_fetch_key:
+            to_delete.append((op.bank_content_id, existing_type))
 
-    # Noo! No bulk delete at the moment, sequential it is
-    for cs in to_delete:
-        sesh.delete(cs)
+    if to_delete:
+        sesh.execute(
+            delete(database.ContentSignal).where(
+                tuple_(
+                    database.ContentSignal.content_id,
+                    database.ContentSignal.signal_type,
+                ).in_(to_delete)
+            )
+        )
     if to_add:
         sesh.execute(insert(database.ContentSignal), to_add)
+
+
+@dataclass
+class _ExistingExchangeData:
+    """
+    What exchange_commit_fetch needs of an ExchangeData row, its BankContent
+    and its ContentSignals
+    """
+
+    id: int
+    fetch_id: str
+    pickled_fetch_signal_metadata: bytes | None
+    bank_content_id: int | None = None
+    # (signal_type, signal_val)
+    signals: list[tuple[str, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -891,23 +950,19 @@ class _BulkDbOpExchangeDataHelper:
 
     exchange_data_id: int | None
     bank_content_id: int | None
-    existing_signals: list[database.ContentSignal]
+    existing_signals: list[tuple[str, str]]
     update_as_signals: dict[type[SignalType], dict[str, FetchedSignalMetadata]]
 
     @classmethod
     def from_existing_exchange_data(
         cls,
-        exchange_data: database.ExchangeData,
+        exchange_data: _ExistingExchangeData,
         update_as_signals: dict[type[SignalType], dict[str, FetchedSignalMetadata]],
     ) -> t.Self:
-        bc = exchange_data.bank_content
-        existing_signals = []
-        if bc is not None:
-            existing_signals = bc.signals
         return cls(
             exchange_data.id,
-            None if bc is None else bc.id,
-            existing_signals,
+            exchange_data.bank_content_id,
+            exchange_data.signals,
             update_as_signals,
         )
 
