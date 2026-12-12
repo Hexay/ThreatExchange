@@ -18,6 +18,7 @@ from threatexchange.signal_type.index import (
 )
 from threatexchange.extensions.vpdq.vpdq_faiss import VPDQHashIndex
 from threatexchange.extensions.vpdq.vpdq_util import (
+    VpdqCompactFeature,
     prepare_vpdq_feature,
     VPDQ_QUALITY_THRESHOLD,
     VPDQ_DISTANCE_THRESHOLD,
@@ -50,12 +51,7 @@ class VPDQIndex(SignalTypeIndex[IndexT]):
     ) -> None:
         super().__init__()
         self.index: VPDQHashIndex = VPDQHashIndex()
-        self._entries: t.List[IndexT] = []
-        self._entry_idx_to_frame_count = array.array("i")
-        self._unique_pdq_to_index_idx: t.Dict[bytes, int] = {}
-        # Most frames belong to one entry, so only shared frames get a list
-        self._index_idx_to_first_entry_idx = array.array("i")
-        self._index_idx_to_more_entry_idx: t.Dict[int, t.List[int]] = {}
+        self._clear_entries()
         self.quality_threshold = quality_threshold
         self.query_match_threshold_pct = query_match_threshold_pct
         self.index_match_threshold_pct = index_match_threshold_pct
@@ -74,13 +70,29 @@ class VPDQIndex(SignalTypeIndex[IndexT]):
         ret.add_all(entries)
         return ret
 
+    def _clear_entries(self) -> None:
+        self._entries: t.List[IndexT] = []
+        self._entry_idx_to_frame_count = array.array("i")
+        self._unique_pdq_to_index_idx: t.Dict[bytes, int] = {}
+        # Most frames belong to one entry, so only shared frames get a list
+        self._index_idx_to_first_entry_idx = array.array("i")
+        self._index_idx_to_more_entry_idx: t.Dict[int, t.List[int]] = {}
+
     def add(self, signal_str: str, entry: IndexT) -> None:
-        entry_id = len(self._entries)
         features = prepare_vpdq_feature(signal_str, self.quality_threshold)
         if not features:
             raise ValueError(
                 "Empty video after deduping/filtering should not be indexed"
             )
+        unique_features = self._add_entry(features, entry)
+        if unique_features:
+            self.index.add_single_video(unique_features)
+
+    def _add_entry(
+        self, features: t.List[VpdqCompactFeature], entry: IndexT
+    ) -> t.List[VpdqCompactFeature]:
+        """Record an entry's frames, returning the ones no other entry has"""
+        entry_id = len(self._entries)
         self._entries.append(entry)
         self._entry_idx_to_frame_count.append(len(features))
         unique_features = []
@@ -93,8 +105,7 @@ class VPDQIndex(SignalTypeIndex[IndexT]):
                 unique_features.append(f)
             else:
                 self._index_idx_to_more_entry_idx.setdefault(idx, []).append(entry_id)
-        if unique_features:
-            self.index.add_single_video(unique_features)
+        return unique_features
 
     def _entry_ids(self, index_idx: int) -> t.Iterator[int]:
         yield self._index_idx_to_first_entry_idx[index_idx]
@@ -155,25 +166,12 @@ class VPDQIndex(SignalTypeIndex[IndexT]):
     def __setstate__(self, d: t.Dict[str, t.Any]) -> None:
         """Implemented for pickle version compatibility."""
         # 1.2.19 => next:
-        ### per-frame feature objects, hex keys and entry lists replaced by
-        ### frame counts, bytes keys and an array of first entries
-        if "_entry_idx_to_features_and_entries" in d:
-            features_and_entries = d.pop("_entry_idx_to_features_and_entries")
-            entry_lists = [e for _, e in d.pop("_index_idx_to_vpdqHex_and_entry")]
-            d["_entries"] = [entry for _, entry in features_and_entries]
-            d["_entry_idx_to_frame_count"] = array.array(
-                "i", (len(features) for features, _ in features_and_entries)
-            )
-            d["_unique_pdq_to_index_idx"] = {
-                binascii.unhexlify(pdq_hex): idx
-                for pdq_hex, idx in d.pop("_unique_vpdqHex_to_index_idx").items()
-            }
-            d["_index_idx_to_first_entry_idx"] = array.array(
-                "i", (entry_ids[0] for entry_ids in entry_lists)
-            )
-            d["_index_idx_to_more_entry_idx"] = {
-                idx: entry_ids[1:]
-                for idx, entry_ids in enumerate(entry_lists)
-                if len(entry_ids) > 1
-            }
+        ### per-frame feature lists and lookups replaced by compact bookkeeping
+        old_entries = d.pop("_entry_idx_to_features_and_entries", None)
+        d.pop("_index_idx_to_vpdqHex_and_entry", None)
+        d.pop("_unique_vpdqHex_to_index_idx", None)
         self.__dict__ = d
+        if old_entries is not None:
+            self._clear_entries()
+            for features, entry in old_entries:
+                self._add_entry(features, entry)

@@ -15,13 +15,11 @@ except (ImportError, ModuleNotFoundError) as e:
     _DISABLED = True
 else:
     import typing as t
-    from threatexchange.extensions.vpdq.vpdq_faiss import VPDQHashIndex
     from threatexchange.extensions.vpdq.vpdq_index import VPDQIndex, VPDQSimilarityInfo
     from threatexchange.extensions.vpdq.vpdq_util import (
         json_to_vpdq,
         prepare_vpdq_feature,
         VPDQ_QUALITY_THRESHOLD,
-        VPDQ_INDEX_MATCH_THRESHOLD_PERCENT,
         vpdq_to_json,
         dedupe,
         quality_filter,
@@ -303,35 +301,6 @@ def test_duplicate_video_matches():
     assert res[1] == IndexMatch(VPDQSimilarityInfo(50.0, 100.0), VIDEO2_META_DATA)
 
 
-class _OldLayoutVPDQIndex:
-    """State and add() of VPDQIndex as of 1.2.19, before the compact layout"""
-
-    def __init__(self, query_match_threshold_pct):
-        self.index = VPDQHashIndex()
-        self._entry_idx_to_features_and_entries = []
-        self._index_idx_to_vpdqHex_and_entry = []
-        self._unique_vpdqHex_to_index_idx = {}
-        self.quality_threshold = VPDQ_QUALITY_THRESHOLD
-        self.query_match_threshold_pct = query_match_threshold_pct
-        self.index_match_threshold_pct = VPDQ_INDEX_MATCH_THRESHOLD_PERCENT
-
-    def add(self, signal_str, entry):
-        entry_id = len(self._entry_idx_to_features_and_entries)
-        features = prepare_vpdq_feature(signal_str, self.quality_threshold)
-        self._entry_idx_to_features_and_entries.append((features, entry))
-        unique_features = []
-        for f in features:
-            idx = self._unique_vpdqHex_to_index_idx.get(f.pdq_hex)
-            if idx is None:
-                idx = len(self._unique_vpdqHex_to_index_idx)
-                self._unique_vpdqHex_to_index_idx[f.pdq_hex] = idx
-                self._index_idx_to_vpdqHex_and_entry.append((idx, list()))
-                unique_features.append(f)
-            self._index_idx_to_vpdqHex_and_entry[idx][1].append(entry_id)
-        if unique_features:
-            self.index.add_single_video(unique_features)
-
-
 def test_load_old_pickle_layout():
     """Indices pickled before the compact layout are converted on load"""
     signals = [
@@ -339,16 +308,23 @@ def test_load_old_pickle_layout():
         (pdq_to_vpdq([F3, F4]), "video2"),
         (pdq_to_vpdq([F1]), "video3"),
     ]
-    old = _OldLayoutVPDQIndex(query_match_threshold_pct=0)
-    for signal, entry in signals:
-        old.add(signal, entry)
-    converted = VPDQIndex.__new__(VPDQIndex)
-    converted.__setstate__(pickle.loads(pickle.dumps(vars(old))))
-
     index = VPDQIndex.build(signals, query_match_threshold_pct=0)
-    assert {k: v for k, v in vars(converted).items() if k != "index"} == {
-        k: v for k, v in vars(index).items() if k != "index"
+    old_state = {
+        "index": index.index,
+        "_entry_idx_to_features_and_entries": [
+            (prepare_vpdq_feature(signal, VPDQ_QUALITY_THRESHOLD), entry)
+            for signal, entry in signals
+        ],
+        "_index_idx_to_vpdqHex_and_entry": [],
+        "_unique_vpdqHex_to_index_idx": {},
+        "quality_threshold": index.quality_threshold,
+        "query_match_threshold_pct": index.query_match_threshold_pct,
+        "index_match_threshold_pct": index.index_match_threshold_pct,
     }
+    converted = VPDQIndex.__new__(VPDQIndex)
+    converted.__setstate__(old_state)
+
+    assert vars(converted) == vars(index)
     for signal, _ in signals:
         res = converted.query(signal)
         assert len(res) >= 2
