@@ -5,6 +5,8 @@ Implementation of SignalTypeIndex abstraction for VPDQ by wrapping
 vpdq_faiss.
 """
 
+import array
+import binascii
 from dataclasses import dataclass
 import typing as t
 
@@ -16,7 +18,6 @@ from threatexchange.signal_type.index import (
 )
 from threatexchange.extensions.vpdq.vpdq_faiss import VPDQHashIndex
 from threatexchange.extensions.vpdq.vpdq_util import (
-    VpdqCompactFeature,
     prepare_vpdq_feature,
     VPDQ_QUALITY_THRESHOLD,
     VPDQ_DISTANCE_THRESHOLD,
@@ -49,11 +50,12 @@ class VPDQIndex(SignalTypeIndex[IndexT]):
     ) -> None:
         super().__init__()
         self.index: VPDQHashIndex = VPDQHashIndex()
-        self._entry_idx_to_features_and_entries: t.List[
-            t.Tuple[t.List[VpdqCompactFeature], IndexT]
-        ] = []
-        self._index_idx_to_vpdqHex_and_entry: t.List[t.Tuple[int, t.List[int]]] = []
-        self._unique_vpdqHex_to_index_idx: t.Dict[str, int] = {}
+        self._entries: t.List[IndexT] = []
+        self._entry_idx_to_frame_count = array.array("i")
+        self._unique_pdq_to_index_idx: t.Dict[bytes, int] = {}
+        # Most frames belong to one entry, so only shared frames get a list
+        self._index_idx_to_first_entry_idx = array.array("i")
+        self._index_idx_to_more_entry_idx: t.Dict[int, t.List[int]] = {}
         self.quality_threshold = quality_threshold
         self.query_match_threshold_pct = query_match_threshold_pct
         self.index_match_threshold_pct = index_match_threshold_pct
@@ -73,25 +75,30 @@ class VPDQIndex(SignalTypeIndex[IndexT]):
         return ret
 
     def add(self, signal_str: str, entry: IndexT) -> None:
-        entry_id = len(self._entry_idx_to_features_and_entries)
+        entry_id = len(self._entries)
         features = prepare_vpdq_feature(signal_str, self.quality_threshold)
         if not features:
             raise ValueError(
                 "Empty video after deduping/filtering should not be indexed"
             )
-        self._entry_idx_to_features_and_entries.append((features, entry))
-        # Use hex to represent the feature because it saves the space
+        self._entries.append(entry)
+        self._entry_idx_to_frame_count.append(len(features))
         unique_features = []
         for f in features:
-            idx = self._unique_vpdqHex_to_index_idx.get(f.pdq_hex)
+            pdq = binascii.unhexlify(f.pdq_hex)
+            idx = self._unique_pdq_to_index_idx.get(pdq)
             if idx is None:
-                idx = len(self._unique_vpdqHex_to_index_idx)
-                self._unique_vpdqHex_to_index_idx[f.pdq_hex] = idx
-                self._index_idx_to_vpdqHex_and_entry.append((idx, list()))
+                self._unique_pdq_to_index_idx[pdq] = len(self._unique_pdq_to_index_idx)
+                self._index_idx_to_first_entry_idx.append(entry_id)
                 unique_features.append(f)
-            self._index_idx_to_vpdqHex_and_entry[idx][1].append(entry_id)
+            else:
+                self._index_idx_to_more_entry_idx.setdefault(idx, []).append(entry_id)
         if unique_features:
             self.index.add_single_video(unique_features)
+
+    def _entry_ids(self, index_idx: int) -> t.Iterator[int]:
+        yield self._index_idx_to_first_entry_idx[index_idx]
+        yield from self._index_idx_to_more_entry_idx.get(index_idx, ())
 
     def query(self, query_hash: str) -> t.List[IndexMatch[IndexT]]:
         """Searches this VPDQ index for query hashes within the index that are no more than the threshold away
@@ -115,21 +122,21 @@ class VPDQIndex(SignalTypeIndex[IndexT]):
         for hash in results:
             for match in results[hash]:
                 # query_str =>  (matched_idx, distance)
-                vpdq_match, entry_list = self._index_idx_to_vpdqHex_and_entry[match[0]]
-                for entry_id in entry_list:
+                index_idx = match[0]
+                for entry_id in self._entry_ids(index_idx):
                     if entry_id not in query_matched:
                         query_matched[entry_id] = set()
                     query_matched[entry_id].add(hash)
 
                     if entry_id not in index_matched:
                         index_matched[entry_id] = set()
-                    index_matched[entry_id].add(vpdq_match)
+                    index_matched[entry_id].add(index_idx)
         for entry_id in query_matched.keys():
             query_matched_percent = len(query_matched[entry_id]) * 100 / len(features)
             index_matched_percent = (
                 len(index_matched[entry_id])
                 * 100
-                / len(self._entry_idx_to_features_and_entries[entry_id][0])
+                / self._entry_idx_to_frame_count[entry_id]
             )
             if (
                 query_matched_percent >= self.query_match_threshold_pct
@@ -140,7 +147,33 @@ class VPDQIndex(SignalTypeIndex[IndexT]):
                         VPDQSimilarityInfo(
                             query_matched_percent, index_matched_percent
                         ),
-                        self._entry_idx_to_features_and_entries[entry_id][1],
+                        self._entries[entry_id],
                     )
                 )
         return matches
+
+    def __setstate__(self, d: t.Dict[str, t.Any]) -> None:
+        """Implemented for pickle version compatibility."""
+        # 1.2.19 => next:
+        ### per-frame feature objects, hex keys and entry lists replaced by
+        ### frame counts, bytes keys and an array of first entries
+        if "_entry_idx_to_features_and_entries" in d:
+            features_and_entries = d.pop("_entry_idx_to_features_and_entries")
+            entry_lists = [e for _, e in d.pop("_index_idx_to_vpdqHex_and_entry")]
+            d["_entries"] = [entry for _, entry in features_and_entries]
+            d["_entry_idx_to_frame_count"] = array.array(
+                "i", (len(features) for features, _ in features_and_entries)
+            )
+            d["_unique_pdq_to_index_idx"] = {
+                binascii.unhexlify(pdq_hex): idx
+                for pdq_hex, idx in d.pop("_unique_vpdqHex_to_index_idx").items()
+            }
+            d["_index_idx_to_first_entry_idx"] = array.array(
+                "i", (entry_ids[0] for entry_ids in entry_lists)
+            )
+            d["_index_idx_to_more_entry_idx"] = {
+                idx: entry_ids[1:]
+                for idx, entry_ids in enumerate(entry_lists)
+                if len(entry_ids) > 1
+            }
+        self.__dict__ = d
