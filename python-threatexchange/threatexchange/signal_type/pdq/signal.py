@@ -8,7 +8,6 @@ from dataclasses import dataclass, field
 import typing as t
 import random
 
-from threatexchange.signal_type.pdq.pdq_hasher import pdq_from_bytes
 from threatexchange.content_type.content_base import ContentType
 from threatexchange.content_type.photo import PhotoContent
 from threatexchange.signal_type import signal_base
@@ -22,7 +21,11 @@ from threatexchange.signal_type.pdq.pdq_utils import (
 from threatexchange.exchanges.impl.fb_threatexchange_signal import (
     HasFbThreatExchangeIndicatorType,
 )
-from threatexchange.signal_type.pdq.pdq_index import PDQIndex
+
+# numpy, faiss and Pillow are imported where they are used, because
+# importing them here would slow the startup of everything that lists signal types
+if t.TYPE_CHECKING:
+    from threatexchange.signal_type.pdq.pdq_index import PDQIndex
 
 
 @dataclass(frozen=True, slots=True, eq=True)
@@ -85,7 +88,9 @@ class PdqSignal(
         return [PhotoContent]
 
     @classmethod
-    def get_index_cls(cls) -> t.Type[PDQIndex]:
+    def get_index_cls(cls) -> t.Type["PDQIndex"]:
+        from threatexchange.signal_type.pdq.pdq_index import PDQIndex
+
         return PDQIndex
 
     @classmethod
@@ -107,6 +112,8 @@ class PdqSignal(
 
     @classmethod
     def hash_from_bytes(cls, bytes_: bytes) -> str:
+        from threatexchange.signal_type.pdq.pdq_hasher import pdq_from_bytes
+
         pdq_hash, quality = pdq_from_bytes(bytes_)
         if quality < cls.QUALITY_THRESHOLD:
             return ""

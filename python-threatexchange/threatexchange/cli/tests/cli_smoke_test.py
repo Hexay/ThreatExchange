@@ -2,6 +2,7 @@
 
 import pytest
 import re
+import subprocess
 import sys
 import typing as t
 
@@ -12,6 +13,15 @@ from threatexchange.cli.command_base import Command, CommandWithSubcommands
 from threatexchange.cli.tests.e2e_test_helper import ThreatExchangeCLIE2eHelper, te_cli
 
 _PRINT_TO_STDERR: bool = False
+
+
+def test_startup_does_not_import_numpy_or_faiss():
+    """Most commands don't need them, and importing them is most of startup"""
+    script = "import sys, threatexchange.cli.main; print({'numpy', 'faiss'} & set(sys.modules))"
+    out = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=True
+    )
+    assert out.stdout.strip() == "set()"
 
 
 def test_all_helps(te_cli: ThreatExchangeCLIE2eHelper, pytestconfig: Config):
