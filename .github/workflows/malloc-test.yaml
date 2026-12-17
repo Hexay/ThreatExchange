@@ -33,11 +33,11 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/idx" && chmod 777 "$RUNNER_TEMP/idx"
           docker run --rm -v "$RUNNER_TEMP/idx:/idx" -v "$PWD/.github/malloc-test:/t:ro" \
-            hma python /t/reload_test.py make /idx 4400000 4700000 2>&1
+            -e PYTHONPATH=/app hma python /t/reload_test.py make /idx 4400000 4700000 2>&1
           ls -la "$RUNNER_TEMP/idx"
       - name: Reload loop
         run: |
-          args=()
+          args=(-e PYTHONPATH=/app)
           [ -n "${{ matrix.preload }}" ] && args+=(-e "LD_PRELOAD=${{ matrix.preload }}")
           prefix=()
           [ "${{ matrix.pymalloc }}" = on ] && prefix=(env -u PYTHONMALLOC)
