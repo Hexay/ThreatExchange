@@ -6,47 +6,29 @@ on:
       - arm64-malloc-test
 
 jobs:
-  reload:
-    name: ${{ matrix.arch }} ${{ matrix.variant }}
+  preload:
+    name: preload ${{ matrix.runner }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # preload "": keep the image's LD_PRELOAD (the x86_64 path)
-          - {arch: arm64, runner: ubuntu-24.04-arm, variant: main, preload: "", pymalloc: "on"}
-          - {arch: arm64, runner: ubuntu-24.04-arm, variant: this-pr, preload: "", pymalloc: "off"}
-          - {arch: arm64, runner: ubuntu-24.04-arm, variant: fixed-preload-main, preload: /usr/lib/aarch64-linux-gnu/libjemalloc.so.2, pymalloc: "on"}
-          - {arch: arm64, runner: ubuntu-24.04-arm, variant: fixed-preload-this-pr, preload: /usr/lib/aarch64-linux-gnu/libjemalloc.so.2, pymalloc: "off"}
-          - {arch: amd64, runner: ubuntu-24.04, variant: main, preload: "", pymalloc: "on"}
-          - {arch: amd64, runner: ubuntu-24.04, variant: this-pr, preload: "", pymalloc: "off"}
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v4
       - name: Build image
         run: docker build -q -t hma hasher-matcher-actioner
-      - name: Host
+      - name: Check jemalloc is loaded and purge works
         run: |
-          uname -m; nproc; free -g; getconf PAGESIZE
-          docker run --rm hma sh -c 'ls /usr/lib/*/libjemalloc.so.2; python -VV'
-      - name: Build indices
-        run: |
-          mkdir -p "$RUNNER_TEMP/idx" && chmod 777 "$RUNNER_TEMP/idx"
-          docker run --rm -v "$RUNNER_TEMP/idx:/idx" -v "$PWD/.github/malloc-test:/t:ro" \
-            -e PYTHONPATH=/app hma python /t/reload_test.py make /idx 4400000 4700000 2>&1
-          ls -la "$RUNNER_TEMP/idx"
-      - name: Reload loop
-        run: |
-          args=(-e PYTHONPATH=/app)
-          [ -n "${{ matrix.preload }}" ] && args+=(-e "LD_PRELOAD=${{ matrix.preload }}")
-          prefix=()
-          [ "${{ matrix.pymalloc }}" = on ] && prefix=(env -u PYTHONMALLOC)
-          docker run --rm -v "$RUNNER_TEMP/idx:/idx:ro" -v "$PWD/.github/malloc-test:/t:ro" \
-            "${args[@]}" hma "${prefix[@]}" python /t/reload_test.py run /idx 25 2>&1 | tee result.txt
-          {
-            echo "### ${{ matrix.arch }} ${{ matrix.variant }}"
-            echo '```'
-            grep -v "^ERROR: ld.so" result.txt
-            grep -c "^ERROR: ld.so" result.txt | sed 's/^/ld.so preload errors: /'
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          docker run --rm -e PYTHONPATH=/app hma python -c '
+          import ctypes, os, platform, sys
+          from OpenMediaMatch.utils.memory_utils import trim_process_memory
+          maps = open("/proc/self/maps").read()
+          lib = sorted({l.split()[-1] for l in maps.splitlines() if "jemalloc" in l})
+          mallctl = getattr(ctypes.CDLL(None), "mallctl", None)
+          trim_process_memory()
+          print(platform.machine(), "LD_PRELOAD=" + os.environ["LD_PRELOAD"],
+                "PYTHONMALLOC=" + os.environ["PYTHONMALLOC"], "mapped=", lib, "mallctl=", bool(mallctl))
+          sys.exit(0 if lib and mallctl else 1)
+          ' 2> err.txt
+          cat err.txt
+          ! grep -q "ld.so" err.txt
